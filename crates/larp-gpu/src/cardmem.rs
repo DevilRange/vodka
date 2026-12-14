@@ -459,6 +459,7 @@ pub(crate) fn pressure_tick(frame: u64) {
         return;
     }
     let card = figures();
+    crate::allocators::card(card);
     // Only this function accesses PRESSURE, always by try_lock. Serialize
     // the sample and elastic step so two ticks cannot consume the same event.
     let Ok(mut g) = PRESSURE.try_lock() else { return };
