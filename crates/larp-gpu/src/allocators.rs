@@ -8,6 +8,20 @@
 //! not. Its memory grows with what is recorded and is reused, not given
 //! back, at its reset.
 //!
+//! **Retiring.** Under Wine an allocator's memory is the host driver's own:
+//! vkd3d-proton keeps the Vulkan command buffers of every list opened on it
+//! and resets its pool without releasing them, and RADV keeps each command
+//! buffer's largest command stream and upload buffer, on the card where all
+//! of its memory is CPU-visible. Any thread takes any free allocator, so
+//! over a session every command buffer of every allocator meets a heavy
+//! list once and stays that size: card memory no pool of the account names,
+//! which only grows (several GB an hour on a 16 GB Radeon, while every pool
+//! stayed level). Nothing but the allocator's release gives it back. So
+//! there an allocator is released after [`RETIRE_AFTER_WINE`] resets, one a
+//! frame at most, and the next thread that needs one makes it anew
+//! (`LARP_ALLOCATOR_RESETS`: the resets, 0 never; unset elsewhere, where
+//! making an allocator is the costly part and its memory the PC's).
+//!
 //! So an allocator is taken by a thread for the frame (`crate::queue`'s
 //! presents) it is taken in, and every list that thread opens in that frame
 //! records from it while no other list is recording from it (a second list
@@ -22,10 +36,10 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{
-    AtomicBool, AtomicU64,
+    AtomicBool, AtomicU32, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -46,6 +60,8 @@ struct Pooled {
     /// An exclusive native recording. Check busy allocators without
     /// acquiring their lease-state locks.
     recording: AtomicBool,
+    /// Its resets since it was made ([`retire_after`]).
+    resets: AtomicU32,
     state: Mutex<State>,
 }
 
@@ -112,9 +128,56 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
 
-/// Resets an allocator no lease and no thread holds and keeps it for reuse.
+/// The resets an allocator is released after under Wine (module comment):
+/// some fifteen seconds of frames at 40 a second. Long enough that making
+/// allocators and growing their command buffers again is no cost a frame
+/// shows, short enough that what a heavy list left in them does not add up.
+const RETIRE_AFTER_WINE: u32 = 600;
+
+/// The resets after which an allocator is released instead of kept; 0:
+/// never (module comment).
+fn retire_after() -> u32 {
+    static AFTER: OnceLock<u32> = OnceLock::new();
+    *AFTER.get_or_init(|| {
+        let asked = std::env::var("LARP_ALLOCATOR_RESETS").ok().and_then(|s| s.trim().parse::<u32>().ok());
+        let after = asked.unwrap_or(if crate::host::on_wine() { RETIRE_AFTER_WINE } else { 0 });
+        if after != 0 {
+            tracing::info!(
+                "command allocators: each is released after {after} resets, one a frame at most, so the host driver \
+                 gives back the command buffers it keeps for it (LARP_ALLOCATOR_RESETS; 0 keeps them for good)"
+            );
+        }
+        after
+    })
+}
+
+/// The frame an allocator was last retired in: one a frame at most, so the
+/// release of its command buffers is no hitch.
+static RETIRED_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Whether `pooled`, with no lease and no thread, is to be released now
+/// rather than reset and kept.
+fn retires(pooled: &Pooled) -> bool {
+    let after = retire_after();
+    if after == 0 || pooled.resets.load(Relaxed) < after {
+        return false;
+    }
+    let frame = crate::queue::presented();
+    RETIRED_AT.swap(frame, Relaxed) != frame
+}
+
+/// Resets an allocator no lease and no thread holds and keeps it for reuse,
+/// or lets it go where it is due ([`retires`]).
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
+    if retires(&pooled) {
+        // Every list recorded from it has landed (no lease is out), which is
+        // all D3D12 asks before an allocator's release. The last reference
+        // goes with `pooled` here or with the lease that called.
+        COUNTS[RETIRED].fetch_add(1, Relaxed);
+        return;
+    }
+    pooled.resets.fetch_add(1, Relaxed);
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
@@ -251,7 +314,13 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
-            Arc::new(Pooled { allocator, kind, recording: AtomicBool::new(false), state: Mutex::default() })
+            Arc::new(Pooled {
+                allocator,
+                kind,
+                recording: AtomicBool::new(false),
+                resets: AtomicU32::new(0),
+                state: Mutex::default(),
+            })
         }
     };
     lock(&pooled).taken = taken;
@@ -287,11 +356,13 @@ const RESET: usize = 1;
 const LISTS: usize = 2;
 const SKIPPED: usize = 3;
 const ALIVE: usize = 4;
+const RETIRED: usize = 5;
 /// Since the last report: allocators a list was opened on in a frame
 /// (counted once a frame each), allocator resets, lists opened on them,
 /// host lists a submission did not send as they held nothing
-/// ([`skipped`]); and allocators alive.
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// ([`skipped`]); allocators alive; and, since the start, allocators
+/// released for their age ([`retires`]).
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// A submission did not send a host list: it was given back with nothing
 /// recorded since (a title list submitted again with no reset).
@@ -326,12 +397,14 @@ pub(crate) fn log(frames: f64) {
     let untouched = "";
     tracing::debug!(
         "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator), {:.1} reset; \
-         {} alive, {free} of them reset and free; host lists not sent as they held nothing {:.1}{untouched}",
+         {} alive, {free} of them reset and free, {} released for their age since the start; host lists not sent as \
+         they held nothing {:.1}{untouched}",
         used as f64 / frames,
         lists as f64 / frames,
         lists as f64 / used.max(1) as f64,
         reset as f64 / frames,
         COUNTS[ALIVE].load(Relaxed),
+        COUNTS[RETIRED].load(Relaxed),
         skipped as f64 / frames,
     );
 }
